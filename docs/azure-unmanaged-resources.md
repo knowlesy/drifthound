@@ -13,9 +13,12 @@ Collection and comparison both happen on the machine that runs the CLI. The Drif
 
 ## What counts as managed
 
-- A resource is managed when its ID is the `id` attribute of a **managed** resource in state. Data sources do not count.
+- A resource is managed when its ID is the `id` attribute of a **managed** resource in state.
+- Data sources do not make a resource managed. A resource that state only reads through a `data` block is still reported, with `read_by_data_source: true` in its metadata, and the CLI prints how many there are. A hand-made resource group read with `data "azurerm_resource_group"` is exactly what this check should find. If another stack manages it, add that stack's state; otherwise add an ignore rule.
 - IDs are compared without case and without a trailing slash, because Azure IDs are case-insensitive.
-- Only `id` attributes that start with `/subscriptions/` are used. IDs are not split (for example on `|`) and other `*_id` attributes are not scanned, because that would wrongly mark other resources as managed.
+- Only `id` attributes that start with `/subscriptions/` are used. IDs are not split (for example on `|`) and other `*_id` attributes are not scanned, because that would wrongly mark other resources as managed. The one exception is the `|<tenant ID>` suffix that azurerm adds to cross-tenant role assignment IDs, which is removed.
+- `lifecycle { ignore_changes }` makes no difference here: the resource is still in state, so it is managed. Attribute drift comes from `terraform plan`, which applies `ignore_changes` itself.
+- A resource taken out of state (a `removed` block with `destroy = false`, or `terraform state rm`) is reported. It still exists in Azure and nothing manages it any more.
 - Both `terraform show -json` output and raw state (as printed by `terraform state pull`) are read. Terraform state version 3 is not supported.
 - Resource groups are checked too, so a resource group that Terraform does not manage is reported.
 
@@ -27,6 +30,22 @@ Some resources are created and owned by another Azure service, for example the n
 - every resource inside a resource group whose `managedBy` is set.
 
 Both checks are needed: the contents of an AKS `MC_*` resource group do not carry `managedBy` themselves, only the group does. Pass `--include-managed-by` to report them anyway. The CLI prints how many resources it skipped.
+
+### Role and policy assignments (opt-in)
+
+Pass `--include-assignments` to also check role assignments (`authorizationresources`) and policy assignments (`policyresources`). Each table is queried on its own. The rules are the same as for resources, plus:
+
+- Only assignments whose ID is under a scanned `/subscriptions/<id>` are compared. Assignments at management group or tenant scope belong to another scope; the CLI counts them and leaves them out.
+- Assignments inside a resource group with `managedBy` (for example an AKS `MC_*` group) are skipped, like other resources there.
+- The name is the last segment of the ID, so a role assignment shows its GUID.
+
+It is off by default because Azure services create role assignments of their own, for example for managed identities. Expect to add ignore rules the first time you turn it on.
+
+### Not checked
+
+- **Management locks.** Microsoft's list of Resource Graph tables does not include `Microsoft.Authorization/locks`, so locks cannot be listed this way.
+- **Other Resource Graph tables**, such as custom role definitions, security and Advisor resources. Only `resources`, resource groups from `resourcecontainers`, and (opt-in) the two assignment types above are read.
+- **Platform resources not in the built-in list.** The list below is fixed. Add your own rule for anything else Azure creates for you that does not carry `managedBy`.
 
 ## Built-in ignore list
 
