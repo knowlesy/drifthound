@@ -240,39 +240,51 @@ module DriftHoundCli
   # Reads the resources Terraform manages out of state JSON. Both layouts are
   # supported: `terraform show -json` (values.root_module with child_modules)
   # and raw state v4 as printed by `terraform state pull` (resources[].instances[]).
-  # Only the "id" attribute of managed resources is used, and only when it is an
-  # ARM ID. Composite ids and other *_id attributes are not split or scanned:
-  # that would wrongly mark unrelated resources as managed.
+  # Only the "id" attribute is used, and only when it is an ARM ID. Composite ids
+  # and other *_id attributes are not split or scanned: that would wrongly mark
+  # unrelated resources as managed. The one exception is the `|<tenant>` suffix
+  # azurerm adds to cross-tenant role assignment ids.
   module TerraformState
     ARM_ID = %r{\A/subscriptions/}i.freeze
+    CROSS_TENANT_ROLE_ASSIGNMENT = %r{\A(/subscriptions/.+/providers/Microsoft\.Authorization/roleAssignments/[^/|]+)\|[^/|]+\z}i.freeze
 
     def self.normalize(id)
       id.strip.chomp('/').downcase
     end
 
+    # IDs of managed resources
     def self.managed_ids(state)
+      ids_for(state, 'managed')
+    end
+
+    # IDs read by data sources; they do not make a resource managed
+    def self.data_ids(state)
+      ids_for(state, 'data')
+    end
+
+    def self.ids_for(state, mode)
       ids = []
       return ids unless state.is_a?(Hash)
 
-      walk_module(state.dig('values', 'root_module'), ids) if state['values'].is_a?(Hash)
-      collect_state_resources(state['resources'], ids) if state['resources'].is_a?(Array)
+      walk_module(state.dig('values', 'root_module'), ids, mode) if state['values'].is_a?(Hash)
+      collect_state_resources(state['resources'], ids, mode) if state['resources'].is_a?(Array)
       ids.uniq
     end
 
-    def self.walk_module(mod, ids)
+    def self.walk_module(mod, ids, mode)
       return unless mod.is_a?(Hash)
 
       Array(mod['resources']).each do |resource|
-        next unless resource.is_a?(Hash) && resource['mode'] == 'managed'
+        next unless resource.is_a?(Hash) && resource['mode'] == mode
 
         add_id(resource['values'], ids)
       end
-      Array(mod['child_modules']).each { |child| walk_module(child, ids) }
+      Array(mod['child_modules']).each { |child| walk_module(child, ids, mode) }
     end
 
-    def self.collect_state_resources(resources, ids)
+    def self.collect_state_resources(resources, ids, mode)
       resources.each do |resource|
-        next unless resource.is_a?(Hash) && resource['mode'] == 'managed'
+        next unless resource.is_a?(Hash) && resource['mode'] == mode
 
         Array(resource['instances']).each do |instance|
           add_id(instance['attributes'], ids) if instance.is_a?(Hash)
@@ -284,7 +296,10 @@ module DriftHoundCli
       return unless attributes.is_a?(Hash)
 
       id = attributes['id']
-      ids << normalize(id) if id.is_a?(String) && id.strip =~ ARM_ID
+      return unless id.is_a?(String) && id.strip =~ ARM_ID
+
+      id = id.strip.sub(CROSS_TENANT_ROLE_ASSIGNMENT, '\1')
+      ids << normalize(id)
     end
   end
 
@@ -298,6 +313,12 @@ module DriftHoundCli
       QUERY = "resources | union (resourcecontainers | where type =~ 'microsoft.resources/subscriptions/resourcegroups') " \
               '| project id, name, type, location, resourceGroup, subscriptionId, managedBy, tags | order by id asc'
       SUBSCRIPTIONS_QUERY = "resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | project subscriptionId"
+      # Separate queries: union across these tables is not documented. Only id and
+      # type are projected; the other fields are taken from the id.
+      ASSIGNMENT_QUERIES = [
+        "authorizationresources | where type =~ 'microsoft.authorization/roleassignments' | project id, type | order by id asc",
+        "policyresources | where type =~ 'microsoft.authorization/policyassignments' | project id, type | order by id asc"
+      ].freeze
       PAGE_SIZE = 1000
       MAX_PAGES = 2000
       STATE_TOOLS = %w[terraform tofu terragrunt].freeze
@@ -307,6 +328,8 @@ module DriftHoundCli
       FIELD_LIMITS = { resource_type: 255, name: 255, scope: 255, location: 128 }.freeze
       IDENTIFIER_LIMIT = 1024
       RESOURCE_GROUP_ID = %r{\A(/subscriptions/[^/]+/resourcegroups/[^/]+)}i.freeze
+      SUBSCRIPTION_SCOPE = %r{\A/subscriptions/([^/]+)/}i.freeze
+      RESOURCE_GROUP_NAME = %r{\A/subscriptions/[^/]+/resourcegroups/([^/]+)}i.freeze
 
       def self.add_options(parser, opts)
         parser.on('--subscription=ID', 'Azure subscription ID to scan (repeatable, azure tool)') { |v| (opts[:subscriptions] ||= []) << v }
@@ -314,6 +337,7 @@ module DriftHoundCli
         parser.on('--state-file=FILE', 'Terraform state or `show -json` file (repeatable, azure tool)') { |v| (opts[:state_files] ||= []) << v }
         parser.on('--state-tool=TOOL', STATE_TOOLS.join('|') + ' (default terraform, azure tool)') { |v| opts[:state_tool] = v }
         parser.on('--include-managed-by', 'Also report resources owned by another service via managedBy (azure tool)') { opts[:include_managed_by] = true }
+        parser.on('--include-assignments', 'Also check role and policy assignments in the scanned subscriptions (azure tool)') { opts[:include_assignments] = true }
       end
 
       def initialize(opts, runner: DEFAULT_RUNNER)
@@ -362,27 +386,39 @@ module DriftHoundCli
 
       # Returns [unmanaged_items, summary_text]; raises AzureError on any failure
       def collect
-        managed = read_state_sources
+        managed, @data_read = read_state_sources
         raise AzureError, 'no managed resource IDs were found in the state sources (is the state initialised and the right directory used?)' if managed.empty?
 
         verify_subscriptions
         rows = query_graph(QUERY)
+        assignment_count = outside_scope = 0
+        if @opts[:include_assignments]
+          assignments, outside_scope = assignment_rows
+          assignment_count = assignments.size + outside_scope
+          rows += assignments
+        end
         unmanaged, skipped_managed_by, skipped_long = diff(rows, managed)
         unmanaged.sort_by! { |item| item[:identifier].downcase }
         items, dropped = Unmanaged.truncate(unmanaged, max: MAX_UNMANAGED_RESOURCES)
 
-        [ items, summary(rows.size, managed.size, skipped_managed_by, skipped_long, unmanaged.size, items, dropped) ]
+        counts = { rows: rows.size, managed: managed.size, skipped_managed_by: skipped_managed_by, skipped_long: skipped_long,
+                   assignments: assignment_count, outside_scope: outside_scope, unmanaged: unmanaged.size, dropped: dropped }
+        [ items, summary(counts, unmanaged, items) ]
       end
 
       # Every state source must be readable: a partial set would make
       # everything look unmanaged and raise a false drift alarm.
+      # Returns [managed_ids, data_source_ids]
       def read_state_sources
         managed = Set.new
+        data = Set.new
         @state_dirs.each do |dir|
           out, err, status = @runner.call([ @state_tool, 'state', 'pull' ], chdir: dir)
           raise AzureError, "#{@state_tool} state pull failed in #{dir} (exit #{status.exitstatus}): #{clip(err)}" unless status.success?
 
-          managed.merge(parse_state(out, "state pulled from #{dir}"))
+          state = parse_state(out, "state pulled from #{dir}")
+          managed.merge(TerraformState.managed_ids(state))
+          data.merge(TerraformState.data_ids(state))
         end
         @state_files.each do |file|
           begin
@@ -390,16 +426,41 @@ module DriftHoundCli
           rescue SystemCallError => e
             raise AzureError, "cannot read state file #{file}: #{e.class}"
           end
-          managed.merge(parse_state(text, "state file #{file}"))
+          state = parse_state(text, "state file #{file}")
+          managed.merge(TerraformState.managed_ids(state))
+          data.merge(TerraformState.data_ids(state))
         end
-        managed
+        [ managed, data ]
       end
 
       # The parser error is not reported: it would quote part of the state, which can hold secrets
       def parse_state(text, label)
-        TerraformState.managed_ids(JSON.parse(text.to_s))
+        JSON.parse(text.to_s)
       rescue JSON::ParserError
         raise AzureError, "#{label} is not valid JSON"
+      end
+
+      # Role and policy assignments as resource rows. Assignments whose id is not
+      # under a scanned subscription (management group or tenant scope) belong to
+      # another scope and are only counted. Returns [rows, outside_scope_count]
+      def assignment_rows
+        rows = []
+        outside = 0
+        ASSIGNMENT_QUERIES.each do |query|
+          query_graph(query).each do |row|
+            id = row['id']
+            next unless id.is_a?(String) && !id.strip.empty?
+
+            subscription = id.strip[SUBSCRIPTION_SCOPE, 1]
+            unless subscription && @subscriptions.any? { |sub| sub.casecmp?(subscription) }
+              outside += 1
+              next
+            end
+            rows << { 'id' => id, 'type' => row['type'], 'name' => id.strip.split('/').last, 'subscriptionId' => subscription,
+                      'resourceGroup' => id.strip[RESOURCE_GROUP_NAME, 1] }
+          end
+        end
+        [ rows, outside ]
       end
 
       def verify_subscriptions
@@ -507,6 +568,7 @@ module DriftHoundCli
         if metadata.to_json.bytesize > TAGS_LIMIT_BYTES
           metadata = { subscription_id: row['subscriptionId'], managed_by: row['managedBy'], tags_truncated: true }
         end
+        metadata[:read_by_data_source] = true if data_read?(id)
         {
           identifier: id.strip,
           resource_type: limit(row['type'], :resource_type),
@@ -523,15 +585,24 @@ module DriftHoundCli
         value.to_s[0, FIELD_LIMITS.fetch(field)]
       end
 
-      def summary(row_count, managed_count, skipped_managed_by, skipped_long, unmanaged_total, items, dropped)
+      def data_read?(id)
+        @data_read&.include?(TerraformState.normalize(id))
+      end
+
+      def summary(counts, unmanaged, items)
         lines = []
         lines << "Subscriptions: #{@subscriptions.join(', ')}"
-        lines << "Resource Graph rows: #{row_count}"
-        lines << "Managed resource IDs: #{managed_count} from #{@state_dirs.size + @state_files.size} state source(s)"
-        lines << "Skipped (managedBy or managed resource group): #{skipped_managed_by}" unless @opts[:include_managed_by]
-        lines << "Skipped (identifier longer than #{IDENTIFIER_LIMIT} characters): #{skipped_long}" if skipped_long.positive?
-        lines << "Unmanaged resources: #{unmanaged_total}"
-        lines << "Only the first #{MAX_UNMANAGED_RESOURCES} are reported; #{dropped} more were dropped." if dropped.positive?
+        lines << "Resource Graph rows: #{counts[:rows]}"
+        if @opts[:include_assignments]
+          lines << "Role and policy assignments: #{counts[:assignments]} (#{counts[:outside_scope]} outside the scanned subscriptions, not compared)"
+        end
+        lines << "Managed resource IDs: #{counts[:managed]} from #{@state_dirs.size + @state_files.size} state source(s)"
+        lines << "Skipped (managedBy or managed resource group): #{counts[:skipped_managed_by]}" unless @opts[:include_managed_by]
+        lines << "Skipped (identifier longer than #{IDENTIFIER_LIMIT} characters): #{counts[:skipped_long]}" if counts[:skipped_long].positive?
+        lines << "Unmanaged resources: #{counts[:unmanaged]}"
+        data_only = unmanaged.count { |item| item[:metadata][:read_by_data_source] }
+        lines << "Of these, read by a Terraform data source but not managed: #{data_only}" if data_only.positive?
+        lines << "Only the first #{MAX_UNMANAGED_RESOURCES} are reported; #{counts[:dropped]} more were dropped." if counts[:dropped].positive?
         listed = items.first(MAX_LISTED)
         unless listed.empty?
           lines << ''

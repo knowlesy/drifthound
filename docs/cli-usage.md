@@ -85,6 +85,7 @@ The options below apply to `--tool=azure` only.
 | `--state-file`    | One of the two state options | A Terraform state file or `terraform show -json` output. Repeat it for several files. |
 | `--state-tool`    | No       | `terraform` (default), `tofu` or `terragrunt`. The command used by `--state-dir`. |
 | `--include-managed-by` | No  | Also report resources that another Azure service owns (`managedBy`). |
+| `--include-assignments` | No | Also check role and policy assignments in the scanned subscriptions. |
 
 The options below apply to `--tool=argocd` only.
 
