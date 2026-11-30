@@ -368,4 +368,103 @@ class AzureUnmanagedTest < ActiveSupport::TestCase
     assert_equal "azure", posted[1][:source]
     assert_equal "main", posted[0][:branch]
   end
+
+  ROLE_RG = "/subscriptions/#{S1}/resourceGroups/rg-app/providers/Microsoft.Authorization/roleAssignments/11111111-1111-1111-1111-111111111111".freeze
+  ROLE_MANAGED = "/subscriptions/#{S1}/providers/Microsoft.Authorization/roleAssignments/22222222-2222-2222-2222-222222222222".freeze
+  ROLE_MG = "/providers/Microsoft.Management/managementGroups/mg-root/providers/Microsoft.Authorization/roleAssignments/33333333-3333-3333-3333-333333333333".freeze
+  ROLE_MC = "#{MC_RG}/providers/Microsoft.Authorization/roleAssignments/44444444-4444-4444-4444-444444444444".freeze
+  POLICY_SUB = "/subscriptions/#{S2}/providers/Microsoft.Authorization/policyAssignments/require-tags".freeze
+  ROLE_OTHER_SUB = "/subscriptions/00000000-0000-0000-0000-000000000099/providers/Microsoft.Authorization/roleAssignments/55555555-5555-5555-5555-555555555555".freeze
+
+  def assignment_runner
+    roles = JSON.generate("data" => [ ROLE_RG, ROLE_MANAGED, ROLE_MG, ROLE_MC, ROLE_OTHER_SUB ].map { |id| { "id" => id, "type" => "microsoft.authorization/roleassignments" } })
+    policies = JSON.generate("data" => [ { "id" => POLICY_SUB, "type" => "microsoft.authorization/policyassignments" } ])
+    queries = DriftHoundCli::Modes::AzureUnmanaged::ASSIGNMENT_QUERIES
+    FakeRunner.new do
+      on(->(cmd) { cmd.first(3) == %w[az graph query] && cmd[cmd.index("-q") + 1] == queries[0] }, stdout: roles)
+      on(->(cmd) { cmd.first(3) == %w[az graph query] && cmd[cmd.index("-q") + 1] == queries[1] }, stdout: policies)
+      stub_az(self)
+    end
+  end
+
+  # A raw state v4 file with one cross-tenant role assignment, as azurerm stores it
+  def with_role_state
+    path = Rails.root.join("tmp/azure_cli_role_state.json")
+    state = { "version" => 4, "resources" => [
+      { "mode" => "managed", "type" => "azurerm_role_assignment", "name" => "x",
+        "instances" => [ { "attributes" => { "id" => "#{ROLE_MANAGED}|99999999-9999-9999-9999-999999999999" } } ] }
+    ] }
+    File.write(path, JSON.generate(state))
+    yield path.to_s
+  ensure
+    FileUtils.rm_f(path)
+  end
+
+  test "resources read only by a data source are reported with a label" do
+    payload = nil
+    out, = capture_io { payload = DriftHoundCli::Modes::AzureUnmanaged.new(azure_opts, runner: az_runner).build_payload }
+    items = payload[:unmanaged_resources].index_by { |item| item[:identifier] }
+
+    assert_equal true, items[KV_APP][:metadata][:read_by_data_source]
+    assert_equal true, items[RG_MANUAL][:metadata][:read_by_data_source]
+    assert_not items[STMANUAL][:metadata].key?(:read_by_data_source)
+    assert_match(/read by a Terraform data source but not managed: 2/, out)
+  end
+
+  test "assignments are not queried by default" do
+    runner = az_runner
+    azure_payload(azure_opts, runner)
+
+    queried = graph_calls(runner).map { |cmd| cmd[cmd.index("-q") + 1] }
+    assert_empty queried & DriftHoundCli::Modes::AzureUnmanaged::ASSIGNMENT_QUERIES
+  end
+
+  test "--include-assignments reports unmanaged role and policy assignments in the scanned subscriptions" do
+    with_role_state do |role_state|
+      opts = azure_opts(include_assignments: true, state_files: azure_opts[:state_files] + [ role_state ])
+      payload = nil
+      out, = capture_io { payload = DriftHoundCli::Modes::AzureUnmanaged.new(opts, runner: assignment_runner).build_payload }
+      ids = identifiers(payload)
+
+      assert_equal "ok", payload[:status]
+      assert_includes ids, ROLE_RG
+      assert_includes ids, POLICY_SUB
+      assert_not_includes ids, ROLE_MANAGED, "the |tenant suffix in state must not hide the match"
+      assert_not_includes ids, ROLE_MG, "management group scope is not in a scanned subscription"
+      assert_not_includes ids, ROLE_OTHER_SUB
+      assert_not_includes ids, ROLE_MC, "assignments inside a managedBy resource group are skipped like other resources"
+      assert_match(/Role and policy assignments: 6 \(2 outside the scanned subscriptions, not compared\)/, out)
+
+      item = payload[:unmanaged_resources].find { |i| i[:identifier] == ROLE_RG }
+      assert_equal "11111111-1111-1111-1111-111111111111", item[:name]
+      assert_equal "rg-app", item[:scope]
+      assert_equal "microsoft.authorization/roleassignments", item[:resource_type]
+      assert_equal S1, item[:metadata][:subscription_id]
+      assert_nil payload[:unmanaged_resources].find { |i| i[:identifier] == POLICY_SUB }[:scope]
+    end
+  end
+
+  test "a failing assignment query fails the whole run" do
+    runner = FakeRunner.new do
+      on(->(cmd) { cmd.first(3) == %w[az graph query] && cmd[cmd.index("-q") + 1].start_with?("authorizationresources") }, stderr: "AuthorizationFailed", exit: 1)
+      stub_az(self)
+    end
+
+    assert_error azure_payload(azure_opts(include_assignments: true), runner), /AuthorizationFailed/
+  end
+
+  test "only the cross-tenant role assignment suffix is stripped from state ids" do
+    state = { "version" => 4, "resources" => [
+      { "mode" => "managed", "instances" => [ { "attributes" => { "id" => "#{ROLE_MANAGED}|99999999-9999-9999-9999-999999999999" } } ] },
+      { "mode" => "managed", "instances" => [ { "attributes" => { "id" => "#{STMANUAL}|other" } } ] }
+    ] }
+
+    assert_equal [ ROLE_MANAGED.downcase, "#{STMANUAL}|other".downcase ], DriftHoundCli::TerraformState.managed_ids(state)
+  end
+
+  test "data_ids lists data source ids only" do
+    ids = DriftHoundCli::TerraformState.data_ids(JSON.parse(fixture_text("tf_show.json")))
+
+    assert_equal [ KV_APP.downcase ], ids
+  end
 end
