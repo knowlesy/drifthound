@@ -67,6 +67,10 @@ class BuiltinIgnoreRules
       argo_rule("system-roles", "rbac.authorization.k8s.io/Role/*/system:*", "Kubernetes system Roles"),
       argo_rule("system-rolebindings", "rbac.authorization.k8s.io/RoleBinding/*/system:*", "Kubernetes system RoleBindings"),
       argo_rule("system-priorityclasses", "scheduling.k8s.io/PriorityClass/_cluster/system-*", "Built-in PriorityClasses"),
+      # Name set by the API server (DefaultServiceCIDRName); other ServiceCIDRs are still reported
+      argo_rule("default-servicecidr", "networking.k8s.io/ServiceCIDR/_cluster/kubernetes", "Default ServiceCIDR", match_type: "exact"),
+      # Kubernetes requires the signer name as a prefix, and writing one needs attest permission on that signer
+      argo_rule("apiserver-trustbundle", "certificates.k8s.io/ClusterTrustBundle/_cluster/kubernetes.io:kube-apiserver-serving:*", "API server ClusterTrustBundle"),
       argo_rule("argocd-crd-applications", "apiextensions.k8s.io/CustomResourceDefinition/_cluster/applications.argoproj.io", "Argo CD CRD", match_type: "exact"),
       argo_rule("argocd-crd-applicationsets", "apiextensions.k8s.io/CustomResourceDefinition/_cluster/applicationsets.argoproj.io", "Argo CD CRD", match_type: "exact"),
       argo_rule("argocd-crd-appprojects", "apiextensions.k8s.io/CustomResourceDefinition/_cluster/appprojects.argoproj.io", "Argo CD CRD", match_type: "exact"),

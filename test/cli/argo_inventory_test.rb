@@ -21,7 +21,7 @@ class ArgoInventoryTest < ActiveSupport::TestCase
 
   test "the column list matches the order the fixtures are written in" do
     assert_equal ARGO_COLUMNS, Argo::COLUMNS.map(&:first)
-    assert_equal 24, Argo::COLUMNS.size
+    assert_equal 25, Argo::COLUMNS.size
   end
 
   test "the jsonpath template escapes dots in map keys" do
@@ -40,7 +40,8 @@ class ArgoInventoryTest < ActiveSupport::TestCase
     assert_includes Argo.template(Argo::DEFAULT_INSTANCE_LABEL, "secrets"), "{.type}"
     assert_includes Argo.template(Argo::DEFAULT_INSTANCE_LABEL, "persistentvolumes"), "{.spec.claimRef.name}"
     assert_includes Argo.template(Argo::DEFAULT_INSTANCE_LABEL, "statefulsets.apps"), "{.spec.volumeClaimTemplates[*].metadata.name}"
-    assert_no_match(/\.type|claimRef|volumeClaimTemplates/, Argo.template(Argo::DEFAULT_INSTANCE_LABEL, "widgets.example.com"))
+    assert_includes Argo.template(Argo::DEFAULT_INSTANCE_LABEL, "ipaddresses.networking.k8s.io"), '{.metadata.labels.ipaddress\.kubernetes\.io/managed-by}'
+    assert_no_match(/\.type|claimRef|volumeClaimTemplates|ipaddress/, Argo.template(Argo::DEFAULT_INSTANCE_LABEL, "widgets.example.com"))
     assert_equal 21, Argo.template(Argo::DEFAULT_INSTANCE_LABEL, "secrets").scan('{"\t"}').size + 1
     assert_equal 22, Argo.template(Argo::DEFAULT_INSTANCE_LABEL, "persistentvolumes").scan('{"\t"}').size + 1
   end

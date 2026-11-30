@@ -9,12 +9,13 @@ module ArgoCliFixtures
   ARGO_COLUMNS = %i[
     api_version kind namespace name uid created_at owner_refs tracking_id installation_id helm_release helm_release_ns
     provisioned_by instance_label managed_by app_name part_of helm_chart aks_managedby addon_mode bootstrapping
-    vct_names claim_ns claim_name type
+    vct_names claim_ns claim_name type ipaddress_managed_by
   ].freeze
 
   # Columns that are only printed for the kinds that need them
-  ARGO_KIND_COLUMNS = { "statefulsets.apps" => %i[vct_names], "persistentvolumes" => %i[claim_ns claim_name], "secrets" => %i[type] }.freeze
-  ARGO_KIND_ONLY = %i[vct_names claim_ns claim_name type].freeze
+  ARGO_KIND_COLUMNS = { "statefulsets.apps" => %i[vct_names], "persistentvolumes" => %i[claim_ns claim_name], "secrets" => %i[type],
+                        "ipaddresses.networking.k8s.io" => %i[ipaddress_managed_by] }.freeze
+  ARGO_KIND_ONLY = %i[vct_names claim_ns claim_name type ipaddress_managed_by].freeze
 
   # What kubectl prints for a resource: the full row cut down to that kind's columns
   def argo_project(resource, rows)
@@ -23,7 +24,8 @@ module ArgoCliFixtures
   end
 
   def argo_resource_for(kind)
-    { "StatefulSet" => "statefulsets.apps", "PersistentVolume" => "persistentvolumes", "Secret" => "secrets" }.fetch(kind, "pods")
+    { "StatefulSet" => "statefulsets.apps", "PersistentVolume" => "persistentvolumes", "Secret" => "secrets",
+      "IPAddress" => "ipaddresses.networking.k8s.io" }.fetch(kind, "pods")
   end
 
   def argo_fixture(name)

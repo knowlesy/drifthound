@@ -119,6 +119,25 @@ class ArgoUnownedTest < ActiveSupport::TestCase
     assert_not_includes ids, "apps/Deployment/shop/aks-thing"
   end
 
+  test "IPAddresses the Service allocator made are platform managed and others are reported" do
+    rows = argo_obj("networking.k8s.io/v1", "IPAddress", "", "10.0.0.1", ipaddress_managed_by: "ipallocator.k8s.io") +
+           argo_obj("networking.k8s.io/v1", "IPAddress", "", "10.0.0.2") +
+           argo_obj("networking.k8s.io/v1", "IPAddress", "", "10.0.0.3", ipaddress_managed_by: "gateway.example.com")
+    stub = { world: argo_world.merge("ipaddresses.networking.k8s.io" => rows), cluster: argo_fixture("api_resources_cluster.txt") + "ipaddresses.networking.k8s.io\n" }
+    addresses = ->(opts) { identifiers(payload_for(opts, **stub).first).grep(/IPAddress/).map { |id| id.split("/").last } }
+
+    assert_equal %w[10.0.0.2 10.0.0.3], addresses.call({})
+    assert_equal %w[10.0.0.1 10.0.0.2 10.0.0.3], addresses.call(include_platform_managed: true)
+  end
+
+  test "the allocator label counts only on a networking.k8s.io IPAddress" do
+    object = argo_kube("example.com/v1", "IPAddress", "", "10.0.0.1", ipaddress_managed_by: "ipallocator.k8s.io")
+    result = DriftHoundCli::Argo::Classifier.new([ object ], apps: argo_apps, method: "annotation", installation_id: nil,
+                                                 argo_namespaces: [ "argocd" ], include_platform_managed: false).call
+
+    assert_equal [ object ], result.entries.map(&:object)
+  end
+
   test "dynamically provisioned storage is derived from its owner" do
     rows = argo_obj("v1", "PersistentVolumeClaim", "shop", "logs-db-0") + argo_obj("v1", "PersistentVolumeClaim", "shop", "data-db-x")
     pvs = argo_obj("v1", "PersistentVolume", "", "manual-pv") + argo_obj("v1", "PersistentVolume", "", "unbound", provisioned_by: "disk.csi.azure.com")

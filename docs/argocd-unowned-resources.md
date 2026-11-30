@@ -30,6 +30,7 @@ The CLI reports only **roots**: objects that nothing else owns. It checks each o
    - any `addonmanager.kubernetes.io/mode` label;
    - label `kubernetes.io/bootstrapping=rbac-defaults` (the default ClusterRoles and ClusterRoleBindings);
    - a Helm release name that starts with `aks-managed`;
+   - an `IPAddress` with label `ipaddress.kubernetes.io/managed-by=ipallocator.k8s.io` (Kubernetes makes one per Service IP);
    - anything inside a namespace that carries one of the first two labels.
 7. **It is derived storage.** A PersistentVolume that was provisioned for a claim, and a PersistentVolumeClaim that a StatefulSet creates from its `volumeClaimTemplates`.
 
@@ -71,6 +72,8 @@ The server ignores these by default. They are read-only, apply to the `argocd` s
 | `core/ServiceAccount/*/default` | Per-namespace default ServiceAccount |
 | `rbac.authorization.k8s.io/{ClusterRole,ClusterRoleBinding}/_cluster/system:*`, `.../{Role,RoleBinding}/*/system:*` | Kubernetes system RBAC (`system:` is reserved) |
 | `scheduling.k8s.io/PriorityClass/_cluster/system-*` | Built-in PriorityClasses |
+| `networking.k8s.io/ServiceCIDR/_cluster/kubernetes` | The default ServiceCIDR (others are reported) |
+| `certificates.k8s.io/ClusterTrustBundle/_cluster/kubernetes.io:kube-apiserver-serving:*` | The API server's own ClusterTrustBundle |
 | `apiextensions.k8s.io/CustomResourceDefinition/_cluster/{applications,applicationsets,appprojects}.argoproj.io` | Argo CD CRDs |
 | `argoproj.io/AppProject/*/default` | Argo CD's default AppProject |
 | `rbac.authorization.k8s.io/{ClusterRole,ClusterRoleBinding}/_cluster/` `argocd-application-controller`, `argocd-applicationset-controller`, `argocd-server` (exact names) | Argo CD install RBAC |
@@ -79,7 +82,7 @@ The server ignores these by default. They are read-only, apply to the `argocd` s
 | `templates.gatekeeper.sh/ConstraintTemplate/_cluster/k8sazure*`, `constraints.gatekeeper.sh/*/_cluster/azurepolicy-*` | Azure Policy objects |
 | `StorageClass` named exactly `default`, `managed`, `managed-csi`, `managed-csi-premium`, `managed-premium`, `azurefile`, `azurefile-csi`, `azurefile-csi-premium` or `azurefile-premium` | AKS storage defaults |
 
-The Argo CD names follow the upstream cluster install manifests and the StorageClass names follow the AKS documentation, but neither list has been checked against a release or a cluster. Some of the AKS names (the add-on CRD suffixes, the Azure Policy object names, the StorageClass names and the Istio namespace pattern) come from documentation and memory and have not been checked against a live cluster. If a rule hides something it should not, tell the maintainers. A `scope` rule hides the contents of a namespace but not its Namespace object, which is why each system namespace has a second rule. Gatekeeper (`gatekeeper-system`, `*.gatekeeper.sh` CRDs) and the Azure CSI drivers (`*.csi.azure.com`) have no built-in rule, because a name pattern alone would also hide hand-made objects with those names. Objects that AKS labels as its own (`kubernetes.azure.com/managedby=aks`) are already skipped by the CLI. If yours are not labelled, add custom rules, for example `scope` exact `gatekeeper-system`, `identifier` exact `core/Namespace/_cluster/gatekeeper-system`, `identifier` glob `apiextensions.k8s.io/CustomResourceDefinition/_cluster/*.gatekeeper.sh` and `identifier` glob `storage.k8s.io/CSIDriver/_cluster/*.csi.azure.com`. There is deliberately no `scope=default` rule: hand-applied objects in `default` are exactly what this check should find.
+The Argo CD names follow the upstream cluster install manifests and the StorageClass names follow the AKS documentation, but neither list has been checked against a release or a cluster. Some of the AKS names (the add-on CRD suffixes, the Azure Policy object names, the StorageClass names and the Istio namespace pattern) come from documentation and memory and have not been checked against a live cluster. The ServiceCIDR and ClusterTrustBundle names come from the Kubernetes source (v1.34) and were seen on a k3s v1.37 cluster; they have not been checked on AKS. If a rule hides something it should not, tell the maintainers. A `scope` rule hides the contents of a namespace but not its Namespace object, which is why each system namespace has a second rule. Gatekeeper (`gatekeeper-system`, `*.gatekeeper.sh` CRDs) and the Azure CSI drivers (`*.csi.azure.com`) have no built-in rule, because a name pattern alone would also hide hand-made objects with those names. Objects that AKS labels as its own (`kubernetes.azure.com/managedby=aks`) are already skipped by the CLI. If yours are not labelled, add custom rules, for example `scope` exact `gatekeeper-system`, `identifier` exact `core/Namespace/_cluster/gatekeeper-system`, `identifier` glob `apiextensions.k8s.io/CustomResourceDefinition/_cluster/*.gatekeeper.sh` and `identifier` glob `storage.k8s.io/CSIDriver/_cluster/*.csi.azure.com`. There is deliberately no `scope=default` rule: hand-applied objects in `default` are exactly what this check should find.
 
 ## Your own ignore rules
 

@@ -683,7 +683,8 @@ module DriftHoundCli
       [ :vct_names, '.spec.volumeClaimTemplates[*].metadata.name' ],
       [ :claim_ns, '.spec.claimRef.namespace' ],
       [ :claim_name, '.spec.claimRef.name' ],
-      [ :type, '.type' ]
+      [ :type, '.type' ],
+      [ :ipaddress_managed_by, '.metadata.labels.ipaddress\.kubernetes\.io/managed-by' ]
     ].freeze
 
     # These columns are read only for the kinds that need them. A custom resource can hold any
@@ -691,7 +692,8 @@ module DriftHoundCli
     KIND_COLUMNS = {
       'statefulsets.apps' => %i[vct_names],
       'persistentvolumes' => %i[claim_ns claim_name],
-      'secrets' => %i[type]
+      'secrets' => %i[type],
+      'ipaddresses.networking.k8s.io' => %i[ipaddress_managed_by]
     }.freeze
     KIND_ONLY = KIND_COLUMNS.values.flatten.freeze
 
@@ -1251,7 +1253,13 @@ module DriftHoundCli
           !object.addon_mode.empty? ||
           object.bootstrapping == 'rbac-defaults' ||
           object.helm_release.start_with?('aks-managed') ||
+          service_ip?(object) ||
           @platform_namespaces.include?(object.namespace)
+      end
+
+      # Kubernetes allocates one IPAddress per Service IP. They carry no ownerReferences.
+      def service_ip?(object)
+        object.kind == 'IPAddress' && object.group == 'networking.k8s.io' && object.ipaddress_managed_by == 'ipallocator.k8s.io'
       end
 
       def derived_storage?(object)
